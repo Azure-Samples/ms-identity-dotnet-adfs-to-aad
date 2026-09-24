@@ -5,11 +5,14 @@ languages:
 products:
 - azure-active-directory
 - dotnet
-description: "Guidance to help migrate web applications from AD FS to Azure AD"
+description: "Deprecated state migration-specific sample. Use the current Microsoft Entra application migration guidance."
 urlFragment: "ms-identity-dotnet-adfs-to-aad"
 ---
 
 # AD FS to Azure AD application migration playbook for developers
+
+> [!IMPORTANT]
+> **This state migration-specific sample is deprecated and is no longer maintained.** For current guidance, see [AD FS application migration to Microsoft Entra ID](https://learn.microsoft.com/entra/identity/enterprise-apps/migrate-ad-fs-application-howto) and [resources for migrating applications to Microsoft Entra ID](https://learn.microsoft.com/entra/identity/enterprise-apps/migration-resources).
 
 This set of ASP.NET code samples and accompanying tutorials will help you learn how to safely and securely migrate your applications integrated with Active Directory Federation Services (AD FS) to Azure Active Directory (Azure AD). This tutorial is focused towards developers who not only need to learn configuring apps on both AD FS and Azure AD, but also become aware and confident of changes their code base will require in this process.
 
