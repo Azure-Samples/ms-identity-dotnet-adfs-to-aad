@@ -1,0 +1,118 @@
+name: Plan and publish sample update
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        required: true
+        options: [adfs, entra, oidc]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency: maintenance-publisher
+env:
+  SCENARIO: ${{ inputs.scenario }}
+  BASE: ${{ github.event.repository.default_branch }}
+jobs:
+  candidate:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.repository == 'Azure-Samples/ms-identity-dotnet-adfs-to-aad' && !github.event.repository.fork) ||
+       (github.repository == 'hossnrabbit/ms-identity-dotnet-adfs-to-aad' && github.event.repository.fork && vars.MAINTENANCE_FORK_TEST == 'enabled'))
+    runs-on: windows-2022
+    outputs:
+      decision: ${{ steps.plan.outputs.decision }}
+      tree: ${{ steps.build.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: ./build/test-maintenance.ps1
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . .\build\maintenance.ps1
+          $plan = Get-Plan $env:GITHUB_REPOSITORY $env:SCENARIO
+          $plan | ConvertTo-Json -Depth 4 | Set-Content "$env:RUNNER_TEMP\plan.json"
+          $plan | ConvertTo-Json -Depth 4 >> $env:GITHUB_STEP_SUMMARY
+          "decision=$($plan.Decision)" >> $env:GITHUB_OUTPUT
+      - id: build
+        if: steps.plan.outputs.decision == 'ready'
+        run: |
+          . .\build\maintenance.ps1
+          $plan = Get-Content "$env:RUNNER_TEMP\plan.json" -Raw | ConvertFrom-Json
+          Set-Candidate $env:SCENARIO $plan
+          & .\build\check-candidate.ps1 $env:SCENARIO $plan
+          & .\build\test-sample.ps1 $env:SCENARIO
+          & .\build\check-candidate.ps1 $env:SCENARIO $plan
+          git add -u
+          if ($LASTEXITCODE) { throw 'Cannot stage verified tree' }
+          $tree = git write-tree
+          if ($LASTEXITCODE) { throw 'Cannot identify verified tree' }
+          "tree=$tree" >> $env:GITHUB_OUTPUT
+      - if: always() && steps.plan.outputs.decision == 'ready'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-test-result
+          path: artifacts/${{ inputs.scenario }}/result.json
+          if-no-files-found: error
+  publish:
+    needs: candidate
+    if: needs.candidate.outputs.decision == 'ready'
+    environment: maintenance-publisher
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_TREE: ${{ needs.candidate.outputs.tree }}
+        run: |
+          . .\build\maintenance.ps1
+          $plan = Get-Plan $env:GITHUB_REPOSITORY $env:SCENARIO
+          if ($plan.Decision -ne 'ready') { "$($plan.Decision): nothing to publish" >> $env:GITHUB_STEP_SUMMARY; return }
+          Set-Candidate $env:SCENARIO $plan
+          & .\build\check-candidate.ps1 $env:SCENARIO $plan
+          git add -u
+          if ($LASTEXITCODE -or (git write-tree) -cne $env:VERIFIED_TREE) { throw 'New plan differs from tested tree' }
+          git -c user.name='Sample maintenance' -c user.email='noreply@github.com' commit -m "Update $env:SCENARIO authentication dependencies"
+          if ($LASTEXITCODE) { throw 'Commit failed' }
+          $body = @("Tested net472 build + offline protocol fixtures. Live: NOT RUN.", "", "Base: $env:GITHUB_SHA")
+          foreach ($e in $plan.Entries) { $body += "- $($e.Id): $($e.Current) -> $($e.Latest); $($e.Asset); [$($e.Digest)]($($e.Package)); [release]($($e.Release)), [source]($($e.Source))." }
+          $body | Set-Content "$env:RUNNER_TEMP\body.md"
+          "ready=true" >> $env:GITHUB_OUTPUT
+      - id: app
+        if: steps.prepare.outputs.ready == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - id: guard
+        if: steps.prepare.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          . .\build\maintenance.ps1
+          $expected = if ($env:GITHUB_REPOSITORY -eq 'Azure-Samples/ms-identity-dotnet-adfs-to-aad') {'id4s-sample-maintenance-automation'} else {'id4s-sample-maintenance-fork-test'}
+          if ($env:APP_SLUG -cne $expected) { throw 'Wrong publisher installation' }
+          $tip = Invoke-GhJson @('api',"repos/$env:GITHUB_REPOSITORY/branches/$env:BASE")
+          if ($tip.commit.sha -cne $env:GITHUB_SHA) { throw 'Default branch moved' }
+          if (Test-OpenPR $env:GITHUB_REPOSITORY $env:SCENARIO) { 'Skipped: overlapping PR' >> $env:GITHUB_STEP_SUMMARY; return }
+          "publish=true" >> $env:GITHUB_OUTPUT
+      - if: steps.guard.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          $branch = "maintenance/$env:SCENARIO-$env:GITHUB_SHA"
+          git -c credential.helper= -c "credential.helper=!gh auth git-credential" push "https://github.com/$env:GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"
+          if ($LASTEXITCODE) { throw 'Publication push failed' }
+          gh pr create --repo $env:GITHUB_REPOSITORY --base $env:BASE --head $branch --title "Update $env:SCENARIO authentication dependencies" --body-file "$env:RUNNER_TEMP\body.md"
+          if ($LASTEXITCODE) { throw 'PR creation failed; inspect the published branch' }
