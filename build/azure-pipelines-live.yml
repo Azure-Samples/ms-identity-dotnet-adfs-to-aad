@@ -1,0 +1,73 @@
+# Queue from the protected GitHub live dispatcher, never from PR YAML.
+trigger: none
+pr: none
+parameters:
+  - name: pr
+    type: string
+  - name: sha
+    type: string
+stages:
+  - stage: Build
+    jobs:
+      - job: Package
+        pool:
+          vmImage: windows-2022
+        steps:
+          - checkout: self
+            persistCredentials: false
+          - pwsh: |
+              $ErrorActionPreference = 'Stop'
+              if ($env:BUILD_SOURCEBRANCH -ne 'refs/heads/master' -or $env:PR -notmatch '^[1-9]\d*$' -or $env:HEAD_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Untrusted source ref or input' }
+              $repo = $env:BUILD_REPOSITORY_NAME
+              if ($repo -notin 'Azure-Samples/ms-identity-dotnet-adfs-to-aad','hossnrabbit/ms-identity-dotnet-adfs-to-aad') { throw 'Unapproved repository' }
+              $pr = Invoke-RestMethod "https://api.github.com/repos/$repo/pulls/$env:PR"
+              if ($pr.state -ne 'open' -or $pr.head.sha -cne $env:HEAD_SHA -or $pr.head.repo.full_name -ne $repo) { throw 'PR provenance mismatch' }
+              git init -q "$env:AGENT_TEMPDIRECTORY\src"
+              Set-Location "$env:AGENT_TEMPDIRECTORY\src"
+              git fetch -q --depth=1 "https://github.com/$repo.git" "refs/pull/$env:PR/head"
+              if ($LASTEXITCODE -or (git rev-parse FETCH_HEAD) -cne $env:HEAD_SHA) { throw 'PR moved' }
+              git switch --detach FETCH_HEAD
+              if ($LASTEXITCODE) { throw 'Cannot materialize reviewed commit' }
+              $site = '2-AAD-Migration\2-3-From-SAML-to-OIDC'
+              $ms = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+              & $ms "$site\WebApp_SAML_to_OIDC.sln" -restore -p:RestorePackagesConfig=true '-p:RestoreSources=https://api.nuget.org/v3/index.json' -p:Configuration=Release -verbosity:quiet
+              if ($LASTEXITCODE) { throw 'OIDC sample build failed' }
+              $dest = New-Item "$env:BUILD_ARTIFACTSTAGINGDIRECTORY\site" -ItemType Directory
+              foreach ($f in 'bin','Content','Scripts','Views','fonts','Global.asax','Web.config') { Copy-Item "$site\$f" $dest -Recurse }
+              $env:HEAD_SHA | Set-Content "$dest\revision.txt"
+            env:
+              PR: ${{ parameters.pr }}
+              HEAD_SHA: ${{ parameters.sha }}
+          - publish: $(Build.ArtifactStagingDirectory)\site
+            artifact: reviewed-site
+  - stage: Live
+    dependsOn: Build
+    jobs:
+      - deployment: Oidc
+        environment: migration-oidc-lab
+        pool:
+          name: migration-isolated-windows
+        workspace:
+          clean: all
+        variables:
+          - group: migration-oidc-lab-vault
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: false
+                - download: current
+                  artifact: reviewed-site
+                - pwsh: |
+                    & .\build\test-live.ps1
+                  env:
+                    HEAD_SHA: ${{ parameters.sha }}
+                    LAB_TENANT_ID: $(LabTenantId)
+                    LAB_CLIENT_ID: $(LabClientId)
+                    LAB_IDP_STATE: $(LabIdpState)
+                - task: PublishPipelineArtifact@1
+                  condition: always()
+                  inputs:
+                    targetPath: $(Agent.TempDirectory)\oidc-result.json
+                    artifact: live-result

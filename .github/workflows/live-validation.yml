@@ -1,0 +1,84 @@
+name: Reviewed PR live validation
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Reviewed same-repository PR number
+        required: true
+      sha:
+        description: Full reviewed head SHA
+        required: true
+permissions: {}
+jobs:
+  live:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.repository == 'Azure-Samples/ms-identity-dotnet-adfs-to-aad' ||
+       (github.repository == 'hossnrabbit/ms-identity-dotnet-adfs-to-aad' && vars.MAINTENANCE_FORK_TEST == 'enabled'))
+    environment: live-dispatch
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+      id-token: write
+    env:
+      PR: ${{ inputs.pr }}
+      HEAD_SHA: ${{ inputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      CONTEXT: maintenance/live-oidc
+      RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - id: head
+        shell: bash
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" \
+            '.state=="open" and .head.sha==$sha and .head.repo.full_name==$repo'
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="$CONTEXT" -f target_url="$RUN_URL" --silent
+          echo 'pending=true' >> "$GITHUB_OUTPUT"
+      - name: Require effective approval and a writer review on this SHA
+        shell: bash
+        run: |
+          gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json reviewDecision --jq .reviewDecision | grep -Fx APPROVED
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" | jq -e --arg sha "$HEAD_SHA" \
+            'any(.[][]; .state=="APPROVED" and .commit_id==$sha and (.author_association|IN("MEMBER","OWNER","COLLABORATOR")))'
+      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        with:
+          client-id: ${{ vars.LIVE_DISPATCH_CLIENT_ID }}
+          tenant-id: ${{ vars.LIVE_DISPATCH_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Queue trusted Azure Pipeline revision and wait for its terminal result
+        shell: pwsh
+        env:
+          ADO_PROJECT: ${{ vars.LIVE_ADO_PROJECT_URL }}
+          PIPELINE: ${{ vars.LIVE_ADO_PIPELINE_ID }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:ADO_PROJECT -cnotmatch '^https://dev\.azure\.com/[\w.-]+/[\w%-]+$' -or $env:PIPELINE -notmatch '^\d+$') { throw 'Configure protected Azure Pipelines destination' }
+          $token = az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv
+          if ($LASTEXITCODE -or !$token) { throw 'Azure DevOps token unavailable' }
+          Write-Host "::add-mask::$token"
+          $headers = @{ Authorization="Bearer $token" }
+          $url = "$env:ADO_PROJECT/_apis/pipelines/$env:PIPELINE/runs"
+          $body = @{resources=@{repositories=@{self=@{refName="refs/heads/$env:DEFAULT_BRANCH";version=$env:GITHUB_SHA}}};templateParameters=@{pr=$env:PR;sha=$env:HEAD_SHA}} | ConvertTo-Json -Depth 6
+          $run = Invoke-RestMethod "${url}?api-version=7.1" -Method Post -Headers $headers -ContentType application/json -Body $body
+          if (!$run.id) { throw 'Pipeline run missing' }
+          "Azure Pipeline: $env:ADO_PROJECT/_build/results?buildId=$($run.id)" >> $env:GITHUB_STEP_SUMMARY
+          $deadline = [datetime]::UtcNow.AddMinutes(55)
+          do {
+            if ([datetime]::UtcNow -gt $deadline) { throw 'Pipeline approval or test timed out' }
+            Start-Sleep 20
+            $run = Invoke-RestMethod "$url/$($run.id)?api-version=7.1" -Headers $headers
+          } until ($run.state -eq 'completed')
+          if ($run.result -ne 'succeeded') { throw "Pipeline terminal result: $($run.result)" }
+      - if: always() && steps.head.outputs.pending == 'true'
+        shell: bash
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          state=failure
+          if [[ "$RESULT" == success ]]; then state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context="$CONTEXT" -f target_url="$RUN_URL" --silent

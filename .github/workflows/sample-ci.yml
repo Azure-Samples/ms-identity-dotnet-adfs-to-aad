@@ -1,0 +1,34 @@
+name: Sample CI
+on:
+  pull_request:
+  push:
+    branches: [master, 'maintenance/**']
+permissions:
+  contents: read
+jobs:
+  sample:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [adfs, entra, oidc]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: ./build/test-sample.ps1 ${{ matrix.scenario }}
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: result-${{ matrix.scenario }}
+          path: artifacts/${{ matrix.scenario }}/result.json
+          if-no-files-found: error
+  planner:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: ./build/test-maintenance.ps1
